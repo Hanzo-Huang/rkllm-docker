@@ -168,9 +168,9 @@ For future W4A16 conversions, use **W4A16-g128** (`w4a16-g128` in image tags
 and definition names) instead of W4A16 (`w4a16`). The older `w4a16` variant
 remains listed only for existing model artifacts and compatibility.
 
-Gemma 3 4B IT and Gemma 4 E2B IT are VLM-capable upstream models, but their
-RKLLM repositories contain only language-model artifacts. In this project they
-are LLM images and do not accept image input.
+Gemma 3 4B IT has a language-only conversion and does not accept image input.
+Gemma 4 E2B IT retains its legacy language-only images and also has separate
+VLM definitions with vision and audio encoders.
 
 VLM images use a separate package namespace and include both the RKLLM language
 model and RKNN vision encoder:
@@ -195,13 +195,26 @@ at context 4096 and benchmarks at 2048. Language conversion uses RKLLM 1.3.1;
 vision conversion, runtime validation, and benchmarks use RKNN 2.5.0. Model-image
 builds remain pending the owner's future Git push.
 
+Local Gemma 4 E2B IT RK3576 VLM definitions now select the verified
+[8K preview release](https://huggingface.co/HanzoHuang/gemma-4-E2B-it-RKLLM/tree/main/v1.3.1-8k).
+Exports use context 8192; API checks used 4096 and 8192, and benchmarks used
+2048 with both encoders loaded. W4A16-g128 passed 9/14 strict API checks
+(speech omissions and image keyword limits); W8A8 passed 13/14 (exact recall).
+The shared vision encoder retains its below-target cosine result of 0.97914620.
+W4 recalled a marker at 8033 native prefill tokens; W8 misspelled it. W8's
+accepted benchmark measured 4.50 tok/s; W4's swap-affected benchmarks are
+excluded. These are preview artifacts, with the full limits in the model card.
+RK3588 still selects the earlier 4K release. New model-image builds remain
+pending the owner's future Git push.
+
 Toolkit versions are recorded in every model definition and model card:
 
 - **RKLLM Toolkit v1.2.3:** Gemma 3 4B IT, Qwen2.5 1.5B, Qwen2.5 3B, and Qwen3 4B.
 - **RKLLM Toolkit v1.3.0:** DeepSeek R1 Distill Qwen 1.5B, MiniCPM3 4B,
   MiniCPM4 0.5B, Qwen2 0.5B, Qwen3 1.7B, Llama 3.2 1B/3B,
   Gemma 4 E2B IT, and Qwen3.5 2B/4B.
-- **RKLLM Toolkit v1.3.1:** Spark-X2.5 1.7B (text-only, context 4096), and
+- **RKLLM Toolkit v1.3.1:** Gemma 4 E2B IT multimodal (RK3576 export context
+  8192, RK3588 4096), Spark-X2.5 1.7B (text-only, context 4096), and
   Qwen3-VL-2B-Instruct/4B-Instruct (VLM, export context 8192, tested serving
   context 4096, image size 448). The 2B vision encoders use RKNN Toolkit2
   2.5.0; the 4B encoders use 2.3.2. Both were validated with RKNN runtimes
