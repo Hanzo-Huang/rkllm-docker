@@ -160,6 +160,7 @@ ghcr.io/hanzo-huang/rkllm-docker/<llm-or-vlm>/<model>:<platform>-<quantization>
 | Qwen2 0.5B Instruct | — | ✅ | ✅ | ✅ |
 | Qwen2.5 1.5B Instruct | ✅ | — | ✅ | ✅ |
 | Qwen2.5 3B Instruct | ✅ | — | ✅ | ✅ |
+| Qwen3 0.6B | — | ✅ | ✅ | — |
 | Qwen3 1.7B | ✅ | ✅ | ✅ | ✅ |
 | Qwen3 4B | ✅ | ✅ | ✅ | ✅ |
 | Spark-X2.5 1.7B | — | ✅ | ✅ | ✅ |
@@ -214,7 +215,8 @@ Toolkit versions are recorded in every model definition and model card:
 - **RKLLM Toolkit v1.3.0:** DeepSeek R1 Distill Qwen 1.5B, MiniCPM3 4B,
   MiniCPM4 0.5B, Qwen2 0.5B, Qwen3 1.7B, Llama 3.2 1B/3B,
   Gemma 4 E2B IT, and Qwen3.5 2B/4B.
-- **RKLLM Toolkit v1.3.1:** Gemma 4 E2B IT multimodal (export context 8192),
+- **RKLLM Toolkit v1.3.1:** Qwen3 0.6B (RK3576, export context 8192),
+  Gemma 4 E2B IT multimodal (export context 8192),
   Spark-X2.5 1.7B (text-only, context 4096), and
   Qwen3-VL-2B-Instruct/4B-Instruct (VLM, export context 8192, tested serving
   context 4096, image size 448). The 2B vision encoders use RKNN Toolkit2
