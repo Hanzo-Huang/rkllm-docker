@@ -178,6 +178,7 @@ model and RKNN vision encoder:
 
 | VLM model | RK3576 W4A16-g128 | RK3576 W8A8 | RK3588 W8A8 |
 | --- | :---: | :---: | :---: |
+| Qwen3.5 0.8B | ✅ | ✅ | — |
 | Qwen3.5 2B | ✅ | ✅ | ✅ |
 | Qwen3.5 4B | ✅ | ✅ | ✅ |
 
