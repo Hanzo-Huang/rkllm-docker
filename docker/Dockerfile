@@ -50,7 +50,8 @@ COPY app/fastapi_server_vlm.py /app/fastapi_server_vlm.py
 COPY scripts/fix_freq*.sh /app/
 COPY docker/entrypoint.sh /app/docker-entrypoint.sh
 
-RUN chmod 0755 /app/docker-entrypoint.sh /app/fix_freq*.sh \
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh /app/fix_freq*.sh \
+    && chmod 0755 /app/docker-entrypoint.sh /app/fix_freq*.sh \
     && mkdir -p /app/models
 
 EXPOSE 8001

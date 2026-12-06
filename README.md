@@ -252,6 +252,16 @@ The model-free runtime supports two separate modes. Use `MODEL_KIND=llm` for a
 text-only model, or `MODEL_KIND=vlm` when you have both an RKLLM language model
 and an RKNN vision encoder.
 
+### Build and start with Docker Compose
+
+On an RK3588 `linux/arm64` host, place
+`qwen3.5-4b_w8a8_rk3588.rkllm` in `./models` and run this from the repository
+root to build the runtime image from the local Dockerfile and start the service:
+
+```bash
+docker compose up --build -d
+```
+
 ### Custom LLM
 
 Mount one platform-compatible `.rkllm` file into the model-free image:
@@ -351,6 +361,46 @@ needed; those messages may appear alongside the conversation.
 
 LLM images expose both API styles by default. VLM images expose the
 OpenAI-compatible endpoints.
+
+### LLM tool calls
+
+The LLM `POST /v1/chat/completions` endpoint accepts OpenAI-style function
+definitions and `tool_choice` values (`auto`, `none`, `required`, or a named
+function). The server includes the definitions in the model prompt and returns
+validated requests in `choices[0].message.tool_calls`; it does not execute
+tools. The model must follow the requested JSON format, so tool-call quality
+depends on the selected model.
+
+```json
+{
+  "messages": [{"role": "user", "content": "What is 23 C in Fahrenheit?"}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "convert_temperature",
+      "description": "Convert Celsius to Fahrenheit",
+      "parameters": {
+        "type": "object",
+        "properties": {"celsius": {"type": "number"}},
+        "required": ["celsius"],
+        "additionalProperties": false
+      }
+    }
+  }],
+  "tool_choice": "auto",
+  "stream": false
+}
+```
+
+When a tool is selected, the client receives an assistant message with
+`finish_reason: "tool_calls"`, a unique call ID, and JSON-string arguments.
+Execute the call in the client, then send the assistant tool-call message and
+a corresponding `{"role":"tool","tool_call_id":"...","content":"..."}` message
+with the next request. `tool_choice: "required"` and named-function choices
+return an explicit error if the model fails to produce a matching valid call.
+For requests with tools, streaming buffers model output until it can validate a
+tool call or identify a normal text answer; tool calls are emitted in a
+`choices[0].delta.tool_calls` chunk.
 
 ### VLM Image Request
 

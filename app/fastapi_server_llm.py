@@ -19,11 +19,13 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Dict, Any, Generator, Union
+from typing import List, Optional, Dict, Any, Generator, Literal, Union
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from jsonschema.exceptions import SchemaError, ValidationError
+from jsonschema.validators import validator_for
 import uvicorn
 import argparse
 from dataclasses import dataclass
@@ -443,18 +445,43 @@ class RKLLMCallback(ctypes.Structure):
     ]
 
 # ==================== Pydantic Model Definitions ====================
-class ChatMessage(BaseModel):
-    role: str = Field(..., description="Message role: system, user, assistant")
-    content: Union[str, List[Dict[str, Any]]] = Field(..., description="Message content")
-
 class Function(BaseModel):
     name: str = Field(..., description="Function name")
     description: Optional[str] = Field(None, description="Function description")
     parameters: Optional[Dict[str, Any]] = Field(None, description="Function parameters")
+    strict: Optional[bool] = Field(None, description="Whether to enforce strict schemas")
 
 class Tool(BaseModel):
-    type: str = Field(default="function", description="Tool type")
+    type: Literal["function"] = Field(default="function", description="Tool type")
     function: Optional[Function] = Field(None, description="Function definition")
+
+class ToolCallFunction(BaseModel):
+    name: str
+    arguments: str
+
+class ToolCall(BaseModel):
+    id: str
+    type: Literal["function"] = "function"
+    function: ToolCallFunction
+
+class ToolCallFunctionDelta(BaseModel):
+    name: Optional[str] = None
+    arguments: Optional[str] = None
+
+class ToolCallDelta(BaseModel):
+    index: int
+    id: Optional[str] = None
+    type: Optional[str] = None
+    function: ToolCallFunctionDelta
+
+class ChatMessage(BaseModel):
+    role: str = Field(..., description="Message role: system, user, assistant, or tool")
+    content: Optional[Union[str, List[Dict[str, Any]]]] = Field(
+        None, description="Message content"
+    )
+    name: Optional[str] = None
+    tool_call_id: Optional[str] = None
+    tool_calls: Optional[List[ToolCall]] = None
 
 class ChatCompletionRequest(BaseModel):
     model: str = Field(default="rkllm-model", description="Model name")
@@ -472,7 +499,7 @@ class ChatCompletionRequest(BaseModel):
     user: Optional[str] = Field(None, description="User identifier")
     stop: Optional[List[str]] = Field(None, description="Stop sequences")
     tools: Optional[List[Tool]] = Field(None, description="List of tools")
-    tool_choice: Optional[str] = Field(None, description="Tool choice")
+    tool_choice: Optional[Union[str, Dict[str, Any]]] = Field(None, description="Tool choice")
     repeat_penalty: Optional[float] = Field(default=1.1, ge=0.0, le=2.0)
     enable_thinking: Optional[bool] = Field(default=None)
     reasoning_effort: Optional[str] = Field(default=None)
@@ -487,6 +514,7 @@ class AssistantMessage(BaseModel):
     role: str = "assistant"
     content: str = ""
     reasoning_content: Optional[str] = None
+    tool_calls: Optional[List[ToolCall]] = None
 
 
 class ChatCompletionResponseChoice(BaseModel):
@@ -507,6 +535,7 @@ class DeltaMessage(BaseModel):
     role: Optional[str] = Field(None, description="Role")
     content: Optional[str] = Field(None, description="Content")
     reasoning_content: Optional[str] = Field(None, description="Reasoning content")
+    tool_calls: Optional[List[ToolCallDelta]] = Field(None, description="Tool call deltas")
 
 class ChatCompletionStreamResponseChoice(BaseModel):
     index: int = Field(..., description="Choice index")
@@ -852,8 +881,10 @@ class RKLLMModel:
                     logger.exception("Error releasing LLM model resources")
 
 # ==================== Helper Functions ====================
-def message_text(content: Union[str, List[Dict[str, Any]]]) -> str:
+def message_text(content: Optional[Union[str, List[Dict[str, Any]]]]) -> str:
     """Convert OpenAI/Ollama text or content-part messages to plain text."""
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content
 
@@ -862,6 +893,9 @@ def message_text(content: Union[str, List[Dict[str, Any]]]) -> str:
         if isinstance(part, dict) and part.get("type") == "text":
             parts.append(str(part.get("text", "")))
     return "".join(parts)
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is not a valid JSON value")
 
 def build_prompt(messages: List[ChatMessage]) -> str:
     """Build prompt from messages"""
@@ -874,13 +908,255 @@ def build_prompt(messages: List[ChatMessage]) -> str:
         elif msg.role == 'user':
             prompt += f"Human: {content}\n"
         elif msg.role == 'assistant':
-            prompt += f"Assistant: {content}\n"
+            if msg.tool_calls:
+                calls = []
+                for tool_call in msg.tool_calls:
+                    if tool_call.type != "function":
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Only function tool-call history is supported",
+                        )
+                    try:
+                        arguments = json.loads(
+                            tool_call.function.arguments,
+                            parse_constant=_reject_json_constant,
+                        )
+                    except ValueError as error:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Assistant tool-call history contains invalid arguments",
+                        ) from error
+                    if not isinstance(arguments, dict):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Assistant tool-call history arguments must be a JSON object",
+                        )
+                    calls.append(
+                        {
+                            "name": tool_call.function.name,
+                            "arguments": arguments,
+                        }
+                    )
+                prompt += (
+                    "Assistant: "
+                    + json.dumps({"tool_calls": calls}, ensure_ascii=False)
+                    + "\n"
+                )
+            else:
+                prompt += f"Assistant: {content}\n"
+        elif msg.role == 'tool':
+            tool_name = msg.name or msg.tool_call_id or "tool"
+            prompt += f"Tool result ({tool_name}): {content}\n"
 
     # Ensure it ends with Assistant:
     if not prompt.strip().endswith("Assistant:"):
         prompt += "Assistant:"
 
     return prompt
+
+def validate_tool_request(
+    tools: Optional[List[Tool]], tool_choice: Optional[Union[str, Dict[str, Any]]]
+) -> tuple[str, Optional[str]]:
+    """Validate function definitions and normalize OpenAI tool_choice."""
+    if not tools:
+        if tool_choice not in (None, "none"):
+            raise HTTPException(
+                status_code=400,
+                detail="tool_choice requires at least one tool",
+            )
+        return "none", None
+
+    definitions = {}
+    for tool in tools:
+        if tool.type != "function" or tool.function is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Only function tools with a function definition are supported",
+            )
+        name = tool.function.name
+        if not name or name in definitions:
+            raise HTTPException(
+                status_code=400,
+                detail="Tool names must be non-empty and unique",
+            )
+        if tool.function.parameters is not None and not isinstance(
+            tool.function.parameters, dict
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Parameters for tool '{name}' must be a JSON Schema object",
+            )
+        if tool.function.parameters is not None:
+            try:
+                validator_for(tool.function.parameters).check_schema(
+                    tool.function.parameters
+                )
+            except SchemaError as error:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Parameters for tool '{name}' are not a valid JSON Schema",
+                ) from error
+            if tool.function.strict:
+                _validate_strict_schema(tool.function.parameters, name)
+        definitions[name] = tool
+
+    if tool_choice is None or tool_choice == "auto":
+        return "auto", None
+    if tool_choice in ("none", "required"):
+        return tool_choice, None
+    if isinstance(tool_choice, dict):
+        function = tool_choice.get("function")
+        name = function.get("name") if isinstance(function, dict) else None
+        if tool_choice.get("type") == "function" and isinstance(name, str):
+            if name in definitions:
+                return "named", name
+            raise HTTPException(
+                status_code=400,
+                detail=f"tool_choice references unknown function '{name}'",
+            )
+    raise HTTPException(
+        status_code=400,
+        detail="tool_choice must be 'auto', 'none', 'required', or a named function",
+    )
+
+def _validate_strict_schema(schema: Dict[str, Any], tool_name: str) -> None:
+    """Reject schemas that cannot honor OpenAI's strict object requirements."""
+    if "properties" in schema or schema.get("type") == "object":
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        if (
+            not isinstance(properties, dict)
+            or not isinstance(required, list)
+            or set(required) != set(properties)
+            or schema.get("additionalProperties") is not False
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Strict schema for tool '{tool_name}' must require every "
+                "property and set additionalProperties to false",
+            )
+        for child_schema in properties.values():
+            if isinstance(child_schema, dict):
+                _validate_strict_schema(child_schema, tool_name)
+    if isinstance(schema.get("items"), dict):
+        _validate_strict_schema(schema["items"], tool_name)
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        for child_schema in schema.get(keyword, []):
+            if isinstance(child_schema, dict):
+                _validate_strict_schema(child_schema, tool_name)
+
+def build_completion_prompt(request: ChatCompletionRequest) -> str:
+    """Add function definitions and the required tool-call wire format to a prompt."""
+    mode, forced_name = validate_tool_request(request.tools, request.tool_choice)
+    prompt = build_prompt(request.messages)
+    if mode == "none":
+        return prompt
+
+    tools = [
+        {
+            "type": tool.type,
+            "function": tool.function.model_dump(exclude_none=True),
+        }
+        for tool in request.tools or []
+    ]
+    if mode == "auto":
+        choice_instruction = "You may answer normally or request one or more tools."
+    elif mode == "named":
+        choice_instruction = (
+            f"You must request exactly one tool, named '{forced_name}'."
+        )
+    else:
+        choice_instruction = "You must request at least one tool."
+    instruction = (
+        "Available tools (use only these function names and JSON argument schemas):\n"
+        f"{json.dumps(tools, ensure_ascii=False)}\n"
+        f"{choice_instruction} When requesting tools, output only one JSON object "
+        'with this exact shape: {"tool_calls":[{"name":"function_name",'
+        '"arguments":{"argument":"value"}}]}. Do not use Markdown fences or add '
+        "text outside the JSON object."
+    )
+    return f"{prompt[:-len('Assistant:')].rstrip()}\n\n{instruction}\n\nAssistant:"
+
+def parse_tool_call_response(
+    response_text: str,
+    tools: Optional[List[Tool]],
+    tool_choice: Optional[Union[str, Dict[str, Any]]],
+) -> Optional[List[ToolCall]]:
+    """Parse model output into validated calls, or return None for a text answer."""
+    mode, forced_name = validate_tool_request(tools, tool_choice)
+    if mode == "none":
+        return None
+
+    text = response_text.strip()
+    try:
+        payload = json.loads(text, parse_constant=_reject_json_constant)
+    except ValueError as error:
+        looks_like_call = (
+            '"tool_calls"' in text
+            or text.startswith("<tool_call")
+            or text.startswith("<function_call")
+        )
+        if mode in ("required", "named") or looks_like_call:
+            raise ValueError("Model did not return valid tool-call JSON") from error
+        return None
+
+    if not isinstance(payload, dict) or "tool_calls" not in payload:
+        if mode in ("required", "named"):
+            raise ValueError("Model was required to return tool calls")
+        return None
+    if set(payload) != {"tool_calls"}:
+        raise ValueError("Tool-call output must contain only the 'tool_calls' field")
+
+    raw_calls = payload["tool_calls"]
+    if not isinstance(raw_calls, list) or not raw_calls:
+        raise ValueError("'tool_calls' must be a non-empty array")
+    if mode == "named" and len(raw_calls) != 1:
+        raise ValueError("A named tool_choice requires exactly one tool call")
+
+    definitions = {tool.function.name: tool.function for tool in tools or []}
+    calls = []
+    for index, raw_call in enumerate(raw_calls):
+        if not isinstance(raw_call, dict) or set(raw_call) != {"name", "arguments"}:
+            raise ValueError(f"Tool call {index} must contain only name and arguments")
+        name = raw_call["name"]
+        if not isinstance(name, str) or name not in definitions:
+            raise ValueError(f"Tool call {index} references an unknown function")
+        if forced_name is not None and name != forced_name:
+            raise ValueError(f"tool_choice requires function '{forced_name}'")
+
+        arguments = raw_call["arguments"]
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments, parse_constant=_reject_json_constant)
+            except ValueError as error:
+                raise ValueError(f"Tool call {index} arguments are not valid JSON") from error
+        if not isinstance(arguments, dict):
+            raise ValueError(f"Tool call {index} arguments must be a JSON object")
+
+        schema = definitions[name].parameters
+        if schema is not None:
+            try:
+                validator_for(schema)(schema).validate(arguments)
+            except ValidationError as error:
+                raise ValueError(
+                    f"Arguments for '{name}' do not match its JSON Schema: "
+                    f"{error.message}"
+                ) from error
+        calls.append(
+            ToolCall(
+                id=f"call_{uuid.uuid4().hex[:24]}",
+                function=ToolCallFunction(
+                    name=name,
+                    arguments=json.dumps(
+                        arguments,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ),
+                ),
+            )
+        )
+    return calls
 
 def estimate_tokens(text: str) -> int:
     """Estimate token count (rough approximation)"""
@@ -1004,13 +1280,15 @@ def process_chat_completion(request: ChatCompletionRequest, request_id: str) -> 
         and rkllm_model
         and model_supports_reasoning(rkllm_model.model_path)
     ):
-        enable_thinking = True
+        enable_thinking = not (
+            request.tools is not None and request.tool_choice != "none"
+        )
     req_state = RequestState(request_id, thinking=enable_thinking)
     request_states[request_id] = req_state
 
     try:
         # Build prompt
-        prompt = build_prompt(request.messages)
+        prompt = build_completion_prompt(request)
 
         logger.info(
             "[%s] request started: stream=%s messages=%s prompt_chars=%s max_tokens=%s",
@@ -1231,6 +1509,9 @@ async def list_models():
 )
 async def create_chat_completion(request: ChatCompletionRequest):
     """Create chat completion - Fully OpenAI API compatible"""
+    tool_mode, _ = validate_tool_request(request.tools, request.tool_choice)
+    build_prompt(request.messages)
+    tool_mode_active = tool_mode != "none"
     reserve_request_slot()
 
     try:
@@ -1273,43 +1554,119 @@ async def create_chat_completion(request: ChatCompletionRequest):
                     start_time = time.time()
                     last_activity = start_time
                     stream_error = None
+                    stream_finish_reason = None
 
                     while True:
                         if request_id in request_states:
                             req_state = request_states[request_id]
 
                             with req_state.lock:
-                                if req_state.text_queue:
+                                pending = []
+                                if tool_mode_active:
+                                    req_state.text_queue.clear()
+                                elif req_state.text_queue:
                                     pending = list(req_state.text_queue)
                                     req_state.text_queue.clear()
-                                    for delta in pending:
-                                        chunk = ChatCompletionStreamResponse(
-                                            id=request_id,
-                                            created=created,
-                                            model=request.model,
-                                            choices=[
-                                                ChatCompletionStreamResponseChoice(
-                                                    index=0,
-                                                    delta=DeltaMessage(**{delta.channel: delta.text}),
-                                                    finish_reason=None
-                                                )
-                                            ]
+                                completed = req_state.completed.is_set()
+                                request_error = req_state.error
+                                full_response = req_state.full_response
+                                reasoning_response = req_state.reasoning_response
+
+                            for delta in pending:
+                                chunk = ChatCompletionStreamResponse(
+                                    id=request_id,
+                                    created=created,
+                                    model=request.model,
+                                    choices=[
+                                        ChatCompletionStreamResponseChoice(
+                                            index=0,
+                                            delta=DeltaMessage(**{delta.channel: delta.text}),
+                                            finish_reason=None
                                         )
-                                        # FIXED: use model_dump_json() instead of json()
-                                        yield f"data: {chunk.model_dump_json(exclude_unset=True, ensure_ascii=False)}\n\n"
-                                        last_activity = time.time()
+                                    ]
+                                )
+                                yield f"data: {chunk.model_dump_json(exclude_unset=True, ensure_ascii=False)}\n\n"
+                                last_activity = time.time()
 
                             # Check if completed
-                            if req_state.completed.is_set():
-                                if req_state.error:
-                                    stream_error = req_state.error
+                            if completed:
+                                if request_error:
+                                    stream_error = request_error
                                     error_data = {
                                         "error": {
-                                            "message": req_state.error,
+                                            "message": request_error,
                                             "type": "server_error"
                                         }
                                     }
                                     yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
+                                elif tool_mode_active:
+                                    try:
+                                        tool_calls = parse_tool_call_response(
+                                            full_response, request.tools, request.tool_choice
+                                        )
+                                        if tool_calls:
+                                            tool_delta = DeltaMessage(
+                                                tool_calls=[
+                                                    ToolCallDelta(
+                                                        index=index,
+                                                        id=tool_call.id,
+                                                        type=tool_call.type,
+                                                        function=ToolCallFunctionDelta(
+                                                            name=tool_call.function.name,
+                                                            arguments=tool_call.function.arguments,
+                                                        ),
+                                                    )
+                                                    for index, tool_call in enumerate(tool_calls)
+                                                ]
+                                            )
+                                            chunk = ChatCompletionStreamResponse(
+                                                id=request_id,
+                                                created=created,
+                                                model=request.model,
+                                                choices=[
+                                                    ChatCompletionStreamResponseChoice(
+                                                        index=0,
+                                                        delta=tool_delta,
+                                                        finish_reason=None,
+                                                    )
+                                                ],
+                                            )
+                                            yield f"data: {chunk.model_dump_json(exclude_unset=True, ensure_ascii=False)}\n\n"
+                                            stream_finish_reason = "tool_calls"
+                                        else:
+                                            if reasoning_response:
+                                                chunk = ChatCompletionStreamResponse(
+                                                    id=request_id,
+                                                    created=created,
+                                                    model=request.model,
+                                                    choices=[
+                                                        ChatCompletionStreamResponseChoice(
+                                                            index=0,
+                                                            delta=DeltaMessage(
+                                                                reasoning_content=reasoning_response
+                                                            ),
+                                                            finish_reason=None,
+                                                        )
+                                                    ],
+                                                )
+                                                yield f"data: {chunk.model_dump_json(exclude_unset=True, ensure_ascii=False)}\n\n"
+                                            if full_response:
+                                                chunk = ChatCompletionStreamResponse(
+                                                    id=request_id,
+                                                    created=created,
+                                                    model=request.model,
+                                                    choices=[
+                                                        ChatCompletionStreamResponseChoice(
+                                                            index=0,
+                                                            delta=DeltaMessage(content=full_response),
+                                                            finish_reason=None,
+                                                        )
+                                                    ],
+                                                )
+                                                yield f"data: {chunk.model_dump_json(exclude_unset=True, ensure_ascii=False)}\n\n"
+                                    except ValueError as error:
+                                        stream_error = str(error)
+                                        yield f"data: {json.dumps({'error': {'message': stream_error, 'type': 'server_error'}}, ensure_ascii=False)}\n\n"
                                 break
 
                         # Check timeout
@@ -1331,7 +1688,9 @@ async def create_chat_completion(request: ChatCompletionRequest):
                                 ChatCompletionStreamResponseChoice(
                                     index=0,
                                     delta=DeltaMessage(),
-                                    finish_reason=req_state.finish_reason
+                                    finish_reason=(
+                                        stream_finish_reason or req_state.finish_reason
+                                    )
                                 )
                             ]
                         )
@@ -1376,10 +1735,19 @@ async def create_chat_completion(request: ChatCompletionRequest):
                         raise HTTPException(status_code=500, detail=req_state.error)
 
                     # Estimate token usage
-                    prompt_tokens = estimate_tokens(build_prompt(request.messages))
+                    prompt_tokens = estimate_tokens(build_completion_prompt(request))
                     completion_tokens = estimate_tokens(
                         req_state.full_response + req_state.reasoning_response
                     )
+                    try:
+                        tool_calls = parse_tool_call_response(
+                            req_state.full_response, request.tools, request.tool_choice
+                        )
+                    except ValueError as error:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Invalid tool-call output: {error}",
+                        ) from error
 
                     # Build response
                     response = ChatCompletionResponse(
@@ -1390,14 +1758,17 @@ async def create_chat_completion(request: ChatCompletionRequest):
                             ChatCompletionResponseChoice(
                                 index=0,
                                 message=AssistantMessage(
-                                    content=req_state.full_response,
+                                    content="" if tool_calls else req_state.full_response,
                                     **(
                                         {"reasoning_content": req_state.reasoning_response}
                                         if req_state.reasoning_response
                                         else {}
                                     ),
+                                    **({"tool_calls": tool_calls} if tool_calls else {}),
                                 ),
-                                finish_reason=req_state.finish_reason
+                                finish_reason=(
+                                    "tool_calls" if tool_calls else req_state.finish_reason
+                                )
                             )
                         ],
                         usage=UsageInfo(
