@@ -83,10 +83,12 @@ class ThinkingStreamParser:
         "Drafting the response:",
     )
 
-    def __init__(self, enabled: bool = False):
+    def __init__(self, enabled: bool = False, stop_markers: tuple[str, ...] = ()):
         self.enabled = bool(enabled)
         self.in_thinking = False
         self._buffer = ""
+        self.stop_markers = stop_markers
+        self.stopped = False
 
     @staticmethod
     def _marker_at(text: str, start: int, markers: tuple[str, ...]) -> Optional[str]:
@@ -102,12 +104,13 @@ class ThinkingStreamParser:
         return ""
 
     def feed(self, text: str) -> List[OutputDelta]:
-        if not text:
+        if not text or self.stopped:
             return []
         self._buffer += text
         deltas: List[OutputDelta] = []
         while self._buffer:
             markers = self.END_MARKERS if self.in_thinking else self.START_MARKERS + self.END_MARKERS
+            markers += self.stop_markers
             found = None
             for index in range(len(self._buffer)):
                 marker = self._marker_at(self._buffer, index, markers)
@@ -116,6 +119,13 @@ class ThinkingStreamParser:
                     break
             if found:
                 index, marker = found
+                if marker in self.stop_markers:
+                    channel = "reasoning_content" if self.in_thinking else "content"
+                    if index and (channel == "content" or self.enabled):
+                        deltas.append(OutputDelta(channel, self._buffer[:index]))
+                    self.stopped = True
+                    self._buffer = ""
+                    break
                 orphan_end = not self.in_thinking and marker in self.END_MARKERS
                 unmarked_start = (
                     not self.in_thinking and marker in self.UNMARKED_START_MARKERS
@@ -190,9 +200,14 @@ def model_supports_thinking(model_name: str) -> bool:
 
 def runtime_max_tokens(model_name: str, requested: int, thinking: bool) -> int:
     """Reserve hidden generation room for reasoning-only model artifacts."""
-    if model_supports_reasoning(model_name):
+    if model_supports_reasoning(model_name) and (thinking or not model_supports_thinking(model_name)):
         return min(4096, requested + max(512, requested * 2))
     return requested
+
+
+def is_qwen35(model_path: str) -> bool:
+    name = os.path.basename(model_path).lower().replace("_", "-")
+    return "qwen3.5" in name or "qwen-3.5" in name
 
 
 LOG_LEVELS = ("critical", "error", "warning", "info", "debug")
@@ -220,13 +235,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger("rkllm")
 
+RUNTIME_LIB_DIR = os.environ.get("RKLLM_RUNTIME_LIB_DIR") or "/usr/lib"
+RKNN_LIB_PATH = os.path.join(RUNTIME_LIB_DIR, "librknnrt.so")
+RKLLM_LIB_PATH = os.path.join(RUNTIME_LIB_DIR, "librkllmrt.so")
+
 
 def preload_libraries() -> None:
     """Load Rockchip runtimes globally so their dependent symbols resolve."""
     os.environ["LD_LIBRARY_PATH"] = "/usr/lib/aarch64-linux-gnu:/usr/lib:" + os.environ.get(
         "LD_LIBRARY_PATH", ""
     )
-    for library in ("librknnrt.so", "/usr/lib/librkllmrt.so"):
+    for library in (RKNN_LIB_PATH, RKLLM_LIB_PATH):
         try:
             ctypes.CDLL(library, mode=ctypes.RTLD_GLOBAL)
             logger.info("Loaded %s", library)
@@ -391,7 +410,7 @@ class RKNNImageEncoder:
 
     def __init__(self, model_path: str, core_num: int):
         self.model_path = model_path
-        self.lib = ctypes.CDLL("/usr/lib/librknnrt.so", mode=ctypes.RTLD_GLOBAL)
+        self.lib = ctypes.CDLL(RKNN_LIB_PATH, mode=ctypes.RTLD_GLOBAL)
         self.ctx = ctypes.c_uint64(0)
         self.lock = threading.Lock()
         self._setup_signatures()
@@ -641,7 +660,7 @@ class RKNNAudioEncoder(RKNNImageEncoder):
     """Gemma4 audio tower with the SDK's fixed 756-frame log-mel input."""
 
     def __init__(self, model_path: str, core_num: int):
-        self.lib = ctypes.CDLL("/usr/lib/librknnrt.so", mode=ctypes.RTLD_GLOBAL)
+        self.lib = ctypes.CDLL(RKNN_LIB_PATH, mode=ctypes.RTLD_GLOBAL)
         self.ctx = ctypes.c_uint64(0)
         self.lock = threading.Lock()
         self._setup_signatures()
@@ -848,8 +867,40 @@ class RKLLMInferParam(ctypes.Structure):
     ]
 
 
+class RKLLMResultLastHiddenLayer(ctypes.Structure):
+    _fields_ = [
+        ("hidden_states", ctypes.POINTER(ctypes.c_float)),
+        ("embd_size", ctypes.c_int),
+        ("num_tokens", ctypes.c_int),
+    ]
+
+
+class RKLLMResultLogits(ctypes.Structure):
+    _fields_ = [
+        ("logits", ctypes.POINTER(ctypes.c_float)),
+        ("vocab_size", ctypes.c_int),
+        ("num_tokens", ctypes.c_int),
+    ]
+
+
+class RKLLMPerfStat(ctypes.Structure):
+    _fields_ = [
+        ("prefill_time_ms", ctypes.c_float),
+        ("prefill_tokens", ctypes.c_int),
+        ("generate_time_ms", ctypes.c_float),
+        ("generate_tokens", ctypes.c_int),
+        ("memory_usage_mb", ctypes.c_float),
+    ]
+
+
 class RKLLMResult(ctypes.Structure):
-    _fields_ = [("text", ctypes.c_char_p), ("token_id", ctypes.c_int32)]
+    _fields_ = [
+        ("text", ctypes.c_char_p),
+        ("token_id", ctypes.c_int32),
+        ("last_hidden_layer", RKLLMResultLastHiddenLayer),
+        ("logits", RKLLMResultLogits),
+        ("perf", RKLLMPerfStat),
+    ]
 
 
 LLMResultCallbackType = ctypes.CFUNCTYPE(
@@ -872,7 +923,7 @@ class RKLLMCallback(ctypes.Structure):
 
 
 class InferenceState:
-    def __init__(self, thinking: bool = False):
+    def __init__(self, thinking: bool = False, qwen35: bool = False):
         self.text_queue: List[OutputDelta] = []
         self.full_response = ""
         self.reasoning_response = ""
@@ -881,11 +932,19 @@ class InferenceState:
         self.completed = threading.Event()
         self.lock = threading.Lock()
         self.start_time = time.time()
-        self.parser = ThinkingStreamParser(thinking)
+        self.parser = ThinkingStreamParser(
+            thinking, ("<|im_start|>", "<|im_end|>", "<|endoftext|>") if qwen35 else ()
+        )
+        self.parser.in_thinking = thinking and qwen35
+        self.native_prompt_tokens: Optional[int] = None
+        self.native_completion_tokens: Optional[int] = None
+        self.saw_generated_token = False
+        self.native_limit = 0
 
     def append_runtime_text(self, text: str) -> None:
         for marker in ("<｜end▁of▁sentence｜>", "<|endoftext|>", "<|im_end|>", "<turn|>"):
-            text = text.replace(marker, "")
+            if marker not in self.parser.stop_markers:
+                text = text.replace(marker, "")
         for delta in self.parser.feed(text):
             self.text_queue.append(delta)
             if delta.channel == "reasoning_content":
@@ -894,7 +953,11 @@ class InferenceState:
                 self.full_response += delta.text
 
     def finish_output(self) -> None:
-        if self.parser.in_thinking:
+        if not self.parser.stopped and (
+            self.parser.in_thinking
+            or (self.native_limit and self.native_completion_tokens is not None
+                and self.native_completion_tokens >= self.native_limit)
+        ):
             self.finish_reason = "length"
         for delta in self.parser.finish():
             self.text_queue.append(delta)
@@ -918,15 +981,17 @@ class RKLLMRuntime:
     RKLLM_INPUT_MULTIMODAL = 3
     RKLLM_INFER_GENERATE = 0
     RKLLM_RUN_NORMAL = 0
+    RKLLM_RUN_WAITING = 1
     RKLLM_RUN_FINISH = 2
     RKLLM_RUN_ERROR = 3
 
     def __init__(self, model_path: str, platform: str, config: "ServerConfig"):
-        self.lib = ctypes.CDLL("/usr/lib/librkllmrt.so", mode=ctypes.RTLD_GLOBAL)
+        self.lib = ctypes.CDLL(RKLLM_LIB_PATH, mode=ctypes.RTLD_GLOBAL)
         self.handle = ctypes.c_void_p()
         self.lock = threading.Lock()
         self.config = config
         self.platform = platform.lower()
+        self.qwen35 = config.model_family == "qwen" and is_qwen35(model_path)
         self._setup_signatures()
 
         self._callback = LLMResultCallbackType(self._callback_impl)
@@ -972,7 +1037,7 @@ class RKLLMRuntime:
         )
         if ret != 0:
             raise RuntimeError(f"rkllm_init failed with code {ret}")
-        if config.model_family == "gemma4":
+        if config.model_family == "gemma4" or self.qwen35:
             # Recent checkpoints ship a separate, complex chat_template.jinja
             # which the native parser cannot infer from tokenizer_config.json.
             self.lib.rkllm_set_chat_template.argtypes = [
@@ -983,7 +1048,7 @@ class RKLLMRuntime:
                 self.handle, b"", b"", b"",
             )
             if ret != 0:
-                raise RuntimeError(f"Setting Gemma4 chat template failed with code {ret}")
+                raise RuntimeError(f"Disabling the native chat template failed with code {ret}")
         logger.info("RKLLM runtime initialized with official librkllmrt.so")
 
     def _setup_signatures(self) -> None:
@@ -1017,13 +1082,20 @@ class RKLLMRuntime:
             if state is None:
                 return 0
             with state.lock:
-                if state_code == self.RKLLM_RUN_NORMAL and result_ptr and result_ptr.contents.text:
-                    text = result_ptr.contents.text.decode("utf-8", errors="ignore")
-                    state.append_runtime_text(text)
+                if state_code in (self.RKLLM_RUN_NORMAL, self.RKLLM_RUN_WAITING) and result_ptr:
+                    result = result_ptr.contents
+                    state.saw_generated_token |= result.token_id >= 0
+                    if state_code == self.RKLLM_RUN_NORMAL and result.text:
+                        state.append_runtime_text(result.text.decode("utf-8", errors="ignore"))
                 elif state_code == self.RKLLM_RUN_ERROR:
                     state.error = "RKLLM runtime error"
                     state.completed.set()
                 elif state_code == self.RKLLM_RUN_FINISH:
+                    if result_ptr and result_ptr.contents.perf.prefill_tokens > 0:
+                        perf = result_ptr.contents.perf
+                        state.native_prompt_tokens = perf.prefill_tokens
+                        # RKLLM counts the first output token in prefill.
+                        state.native_completion_tokens = perf.generate_tokens + int(state.saw_generated_token)
                     state.finish_output()
                     state.completed.set()
             return 0
@@ -1106,6 +1178,7 @@ class RKLLMRuntime:
         infer_params.sampling_params = ctypes.pointer(sampling_params)
         infer_params.keep_history = 0
         infer_params.max_new_tokens = max_tokens or 0
+        state.native_limit = max_tokens or self.config.default_max_tokens
 
         with self.lock:
             # Every API request contains its complete conversation. Explicitly
@@ -1249,10 +1322,10 @@ def message_parts(message: Message) -> Tuple[str, Optional[str], Optional[str]]:
     return "".join(text_parts), image_url, audio_data
 
 
-def build_prompt(messages: List[Message]) -> Tuple[str, Optional[str], Optional[str]]:
+def build_prompt(messages: List[Message], thinking: bool = False) -> Tuple[str, Optional[str], Optional[str]]:
     prompt_parts = []
     image_url = None
-    gemma_turns = []
+    turns = []
     audio_data = None
     for message in messages:
         text, message_image, message_audio = message_parts(message)
@@ -1266,17 +1339,25 @@ def build_prompt(messages: List[Message]) -> Tuple[str, Optional[str], Optional[
                 raise ValueError("Only one image is supported per request")
             image_url = message_image
             text = "<image>" + text
-        gemma_turns.append((message.role, text))
+        turns.append((message.role, text))
         if message.role == "system":
             prompt_parts.append(f"System: {text}\n")
         elif message.role == "assistant":
             prompt_parts.append(f"Assistant: {text}\n")
         else:
             prompt_parts.append(f"Human: {text}\n")
-    if config.model_family == "gemma4" and gemma_turns:
+    if config.model_family == "gemma4" and turns:
         # Native auto-parsing is disabled for Gemma4. Render complete turns
         # here so system instructions and assistant history retain their roles.
-        return format_gemma4_chat(gemma_turns), image_url, audio_data
+        return format_gemma4_chat(turns), image_url, audio_data
+    if config.model_family == "qwen" and is_qwen35(config.llm_model_path):
+        if any(role not in {"system", "user", "assistant"} for role, _ in turns):
+            raise ValueError("Qwen3.5 supports system, user, and assistant message roles")
+        prompt = "".join(f"<|im_start|>{role}\n{text.strip()}<|im_end|>\n" for role, text in turns)
+        prompt += "<|im_start|>assistant\n<think>\n"
+        if not thinking:
+            prompt += "\n</think>\n\n"
+        return prompt, image_url, audio_data
     prompt = "".join(prompt_parts)
     if not prompt.rstrip().endswith("Assistant:"):
         prompt += "Assistant:"
@@ -1426,7 +1507,7 @@ async def stream_completion(request: ChatCompletionRequest, request_id: str, cre
             request.repeat_penalty or 1.1,
             runtime_max_tokens(
                 config.llm_model_path,
-                request.max_completion_tokens or request.max_tokens,
+                request.max_completion_tokens or request.max_tokens or config.default_max_tokens,
                 enable_thinking,
             ),
             audio_data,
@@ -1617,8 +1698,9 @@ async def list_models():
 async def create_chat_completion(request: ChatCompletionRequest):
     if runtime is None:
         raise HTTPException(status_code=503, detail="VLM runtime is not initialized")
+    thinking = thinking_enabled(request)
     try:
-        prompt, image_url, audio_data = build_prompt(request.messages)
+        prompt, image_url, audio_data = build_prompt(request.messages, thinking)
         if audio_data is not None:
             try:
                 decode_wav(base64.b64decode(audio_data, validate=True))
@@ -1630,7 +1712,7 @@ async def create_chat_completion(request: ChatCompletionRequest):
     reserve_request_slot()
     request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
-    request_states[request_id] = InferenceState(thinking=thinking_enabled(request))
+    request_states[request_id] = InferenceState(thinking, runtime.llm.qwen35)
     logger.info(
         "[%s] request accepted: stream=%s messages=%s image=%s model=%s",
         request_id,
@@ -1654,7 +1736,7 @@ async def create_chat_completion(request: ChatCompletionRequest):
             request_id,
             prompt,
             image_url,
-            thinking_enabled(request),
+            thinking,
             request.temperature,
             request.top_p,
             request.top_k,
@@ -1663,15 +1745,19 @@ async def create_chat_completion(request: ChatCompletionRequest):
             request.repeat_penalty or 1.1,
             runtime_max_tokens(
                 config.llm_model_path,
-                request.max_completion_tokens or request.max_tokens,
-                thinking_enabled(request),
+                request.max_completion_tokens or request.max_tokens or config.default_max_tokens,
+                thinking,
             ),
             audio_data,
         )
         if state.error:
             raise HTTPException(status_code=500, detail=state.error)
-        prompt_tokens = estimate_tokens(prompt)
-        completion_tokens = estimate_tokens(state.full_response + state.reasoning_response)
+        prompt_tokens = state.native_prompt_tokens
+        if prompt_tokens is None:
+            prompt_tokens = estimate_tokens(prompt)
+        completion_tokens = state.native_completion_tokens
+        if completion_tokens is None:
+            completion_tokens = estimate_tokens(state.full_response + state.reasoning_response)
         return ChatCompletionResponse(
             id=request_id,
             created=created,
