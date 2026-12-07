@@ -22,7 +22,10 @@ LABEL org.opencontainers.image.title="RKLLM ${MODEL_KIND} model: ${MODEL_ID}" \
       io.rkllm.target-platform="${TARGET_PLATFORM}" \
       io.rkllm.toolkit.version="${RKLLM_TOOLKIT_VERSION}"
 
-COPY models/.build/ /app/models/
+# Keep each artifact independent so variants can share unchanged encoders.
+COPY --link models/.build/vision/ /
+COPY --link models/.build/audio/ /
+COPY --link models/.build/language/ /
 
 ENV MODEL_PATH=/app/models/${MODEL_FILE} \
     MODEL_KIND=${MODEL_KIND} \

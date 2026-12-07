@@ -79,6 +79,13 @@ Use **Actions → Build model images**:
 - `scope: all` scans and builds every definition under `models/`;
 - `platform: all` builds the selected quantization on every available platform.
 
+Build the runtime image first, then select the same `base_tag` for the
+model images in a release. Use the published `env-<commit>` tag to reuse
+that runtime across separate workflow runs. Each run resolves its tag to
+one digest for all variants. The language model, vision encoder, and audio
+encoder have separate filesystem layers, so users who already have the
+runtime or an identical encoder layer cached only download missing layers.
+
 For private or temporary artifacts, provide the URL override in the workflow
 and configure `MODEL_DOWNLOAD_TOKEN` as a repository secret when needed.
 

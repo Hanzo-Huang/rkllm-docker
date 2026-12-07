@@ -37,7 +37,7 @@ on:
         required: false
         type: string
       base_tag:
-        description: Environment image tag used as the model image base
+        description: Environment image tag resolved once for the whole build
         required: true
         default: env-latest
         type: string
@@ -60,6 +60,7 @@ jobs:
     outputs:
       matrix: ${{ steps.models.outputs.matrix }}
       count: ${{ steps.models.outputs.count }}
+      base_image: ${{ steps.base.outputs.image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -128,6 +129,27 @@ jobs:
           echo "matrix=$(jq -c '{include: .}' <<< "$entries")" >> "$GITHUB_OUTPUT"
           echo "count=$count" >> "$GITHUB_OUTPUT"
 
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve runtime image for all variants
+        id: base
+        shell: bash
+        env:
+          INPUT_BASE_TAG: ${{ inputs.base_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_BASE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$image:$INPUT_BASE_TAG" | jq -er '.digest')"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "Using $image@$digest for all model images"
+          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.model_kind }}/${{ matrix.model_id }}:${{ matrix.platform }}-${{ matrix.quantization }}
     needs: discover
@@ -179,7 +201,7 @@ jobs:
           tag="${INPUT_IMAGE_TAG:-$default_tag}"
           [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
           {
-            echo "model_kind=$MODEL_KIND"; echo "url=$MODEL_URL"; echo "file=$MODEL_FILE"; echo "platform=$INPUT_PLATFORM"; echo "toolkit_version=$RKLLM_TOOLKIT_VERSION"; echo "sha256=${MODEL_SHA256:-}"; echo "vision_url=$VISION_MODEL_URL"; echo "vision_file=${VISION_MODEL_FILE:-}"; echo "vision_sha256=${VISION_MODEL_SHA256:-}"; echo "audio_url=${AUDIO_MODEL_URL:-}"; echo "audio_file=${AUDIO_MODEL_FILE:-}"; echo "audio_sha256=${AUDIO_MODEL_SHA256:-}"; echo "model_family=${VLM_MODEL_FAMILY:-auto}"; echo "image_size=${VLM_IMAGE_SIZE:-392}"; echo "embed_flash=${RKLLM_EMBED_FLASH:-0}"; echo "base_image=$base_image"; echo "image=$image"; echo "tag=$tag"
+            echo "model_kind=$MODEL_KIND"; echo "url=$MODEL_URL"; echo "file=$MODEL_FILE"; echo "platform=$INPUT_PLATFORM"; echo "toolkit_version=$RKLLM_TOOLKIT_VERSION"; echo "sha256=${MODEL_SHA256:-}"; echo "vision_url=$VISION_MODEL_URL"; echo "vision_file=${VISION_MODEL_FILE:-}"; echo "vision_sha256=${VISION_MODEL_SHA256:-}"; echo "audio_url=${AUDIO_MODEL_URL:-}"; echo "audio_file=${AUDIO_MODEL_FILE:-}"; echo "audio_sha256=${AUDIO_MODEL_SHA256:-}"; echo "model_family=${VLM_MODEL_FAMILY:-auto}"; echo "image_size=${VLM_IMAGE_SIZE:-392}"; echo "embed_flash=${RKLLM_EMBED_FLASH:-0}"; echo "image=$image"; echo "tag=$tag"
           } >> "$GITHUB_OUTPUT"
 
       - name: Download model artifacts
@@ -197,17 +219,24 @@ jobs:
           MODEL_DOWNLOAD_TOKEN: ${{ secrets.MODEL_DOWNLOAD_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p models/.build
+          install -d -m 0755 models/.build/{language,vision,audio}/app/models
           download() {
-            local url="$1" file="$2" sha="$3"
-            local args=(--fail --location --retry 3 --output "models/.build/$file")
+            local url="$1" output="$2" sha="$3"
+            local args=(--fail --location --retry 3 --output "$output")
             [[ -n "$MODEL_DOWNLOAD_TOKEN" ]] && args+=(--header "Authorization: Bearer $MODEL_DOWNLOAD_TOKEN")
             curl "${args[@]}" "$url"
-            [[ -z "$sha" ]] || echo "$sha  models/.build/$file" | sha256sum --check --strict
+            [[ -z "$sha" ]] || echo "$sha  $output" | sha256sum --check --strict
+            chmod 0644 "$output"
           }
-          download "$MODEL_URL" "$MODEL_FILE" "$MODEL_SHA256"
-          if [[ -n "$VISION_MODEL_FILE" ]]; then download "$VISION_MODEL_URL" "$VISION_MODEL_FILE" "$VISION_MODEL_SHA256"; fi
-          if [[ -n "$AUDIO_MODEL_FILE" ]]; then download "$AUDIO_MODEL_URL" "$AUDIO_MODEL_FILE" "$AUDIO_MODEL_SHA256"; fi
+          download "$MODEL_URL" "models/.build/language/app/models/$MODEL_FILE" "$MODEL_SHA256"
+          if [[ -n "$VISION_MODEL_FILE" ]]; then
+            download "$VISION_MODEL_URL" "models/.build/vision/app/models/$VISION_MODEL_FILE" "$VISION_MODEL_SHA256"
+          fi
+          if [[ -n "$AUDIO_MODEL_FILE" ]]; then
+            download "$AUDIO_MODEL_URL" "models/.build/audio/app/models/$AUDIO_MODEL_FILE" "$AUDIO_MODEL_SHA256"
+          fi
+          # Include and normalize parent directories as well as the model files.
+          find models/.build -exec touch -h -d @0 {} +
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -225,7 +254,8 @@ jobs:
           platforms: linux/arm64
           push: true
           build-args: |
-            BASE_IMAGE=${{ steps.model.outputs.base_image }}:${{ inputs.base_tag }}
+            BASE_IMAGE=${{ needs.discover.outputs.base_image }}
+            SOURCE_DATE_EPOCH=0
             MODEL_KIND=${{ steps.model.outputs.model_kind }}
             MODEL_ID=${{ matrix.model_id }}:${{ matrix.platform }}-${{ matrix.quantization }}
             MODEL_FILE=${{ steps.model.outputs.file }}
